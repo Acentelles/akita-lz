@@ -289,6 +289,19 @@ where
             s_i8[layout.pad_offset..layout.pad_offset + layout.pad_len]
                 .copy_from_slice(pad_opening.witness_digits());
 
+            #[cfg(feature = "parallel")]
+            let s_i32 = Zeroizing::new(
+                if s_i8.len() >= (1 << 15) && akita_constant_time::in_secret_pool() {
+                    use rayon::prelude::*;
+                    s_i8.par_iter()
+                        .with_min_len(1 << 14)
+                        .map(|&d| i32::from(d))
+                        .collect::<Vec<_>>()
+                } else {
+                    s_i8.iter().map(|&d| i32::from(d)).collect::<Vec<_>>()
+                },
+            );
+            #[cfg(not(feature = "parallel"))]
             let s_i32 = Zeroizing::new(s_i8.iter().map(|&d| i32::from(d)).collect::<Vec<_>>());
 
             // Precompute witness-only R_64 quantities ONCE before the attempt loop:
