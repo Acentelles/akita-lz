@@ -637,44 +637,41 @@ where
                     )
                 }));
             let positions = core::array::from_fn::<_, CHALLENGE_RING_DIM, _>(|pos| pos as u8);
-            shift_full.fill(0);
+            // The public Gaussian and challenge supports bound the sum in i32.
+            let y_full = if has_public_spans {
+                y_with_public.as_slice()
+            } else {
+                y_priv.as_slice()
+            };
             let (residual_digits, pad_digits) = s_i8.split_at(layout.pad_offset);
+            let (residual_y, pad_y) = y_full.split_at(layout.pad_offset);
             let (residual_shift, pad_shift) = shift_full.split_at_mut(layout.pad_offset);
+            let (residual_z, pad_z) = z.split_at_mut(layout.pad_offset);
             if let Some(a_setup) = residual_setup {
-                super::ring::mul_challenge_into::<true>(
+                super::ring::mul_challenge_add_into::<true>(
                     &positions,
                     &*coefficients,
                     a_setup.ring_dim(),
                     residual_digits,
+                    residual_y,
                     residual_shift,
-                );
+                    residual_z,
+                )?;
+            } else {
+                // No residual ring: the prefix (empty for a well-formed layout)
+                // keeps a zero shift, so the response there is the mask.
+                residual_shift.fill(0);
+                residual_z.copy_from_slice(residual_y);
             }
-            super::ring::mul_challenge_into::<true>(
+            super::ring::mul_challenge_add_into::<true>(
                 &positions,
                 &*coefficients,
                 pad_setup.params().ring_dim,
                 pad_digits,
+                pad_y,
                 pad_shift,
-            );
-
-            // The public Gaussian and challenge supports bound the sum in i32.
-            let y_full = if has_public_spans {
-                &y_with_public
-            } else {
-                &y_priv
-            };
-            #[cfg(feature = "parallel")]
-            {
-                use rayon::prelude::*;
-                z.par_iter_mut()
-                    .with_min_len(1 << 14)
-                    .zip(y_full.par_iter().zip(shift_full.par_iter()))
-                    .for_each(|(dest, (&y, &v))| *dest = y + v);
-            }
-            #[cfg(not(feature = "parallel"))]
-            for (dest, (&y, &v)) in z.iter_mut().zip(y_full.iter().zip(shift_full.iter())) {
-                *dest = y + v;
-            }
+                pad_z,
+            )?;
             let (z_for_rej, v_for_rej) = if has_public_spans {
                 for ((z_priv, v_priv), &idx) in
                     z_priv.iter_mut().zip(v_priv.iter_mut()).zip(&priv_indices)

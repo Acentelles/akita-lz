@@ -134,6 +134,104 @@ pub(super) fn mul_challenge_into<const SMALL_TAPS: bool>(
         .for_each(apply);
 }
 
+/// Multiply `digits` by the challenge and write both `shift_out = c * digits`
+/// and `z_out = y + shift_out` in a single pass, overwriting both outputs.
+///
+/// Tap positions determine slice boundaries and must be public. For an
+/// unpublished challenge, use all positions in order, including zero taps.
+pub(super) fn mul_challenge_add_into<const SMALL_TAPS: bool>(
+    positions: &[u8],
+    coefficients: &[i8],
+    ring_dim: usize,
+    digits: &[i8],
+    y: &[i32],
+    shift_out: &mut [i32],
+    z_out: &mut [i32],
+) -> Result<(), AkitaError> {
+    if ring_dim == 0 || !ring_dim.is_multiple_of(CHALLENGE_RING_DIM) {
+        return Err(AkitaError::InvalidSetup(format!(
+            "challenge ring_dim {ring_dim} must be a positive multiple of {CHALLENGE_RING_DIM}"
+        )));
+    }
+    if !digits.len().is_multiple_of(ring_dim) {
+        return Err(AkitaError::InvalidSize {
+            expected: digits.len().next_multiple_of(ring_dim),
+            actual: digits.len(),
+        });
+    }
+    for actual in [y.len(), shift_out.len(), z_out.len()] {
+        if actual != digits.len() {
+            return Err(AkitaError::InvalidSize {
+                expected: digits.len(),
+                actual,
+            });
+        }
+    }
+    assert_eq!(positions.len(), coefficients.len());
+    let mut seen = 0u64;
+    for &pos in positions {
+        assert!(usize::from(pos) < CHALLENGE_RING_DIM);
+        let bit = 1u64 << pos;
+        assert_eq!(seen & bit, 0, "challenge tap positions must be distinct");
+        seen |= bit;
+    }
+    let stride = ring_dim / CHALLENGE_RING_DIM;
+    let apply = |src: &[i8], y_src: &[i32], shift_dst: &mut [i32], z_dst: &mut [i32]| {
+        if SMALL_TAPS && ring_dim <= 512 {
+            // The sampled challenge has at most 64 taps of magnitude at most
+            // two, and each coordinate is an i8. The sum fits i16.
+            let mut scratch = zeroize::Zeroizing::new([0i16; 512]);
+            let acc = &mut scratch[..ring_dim];
+            accumulate_challenge(positions, coefficients, stride, src, acc);
+            for (((s_slot, z_slot), &y_val), &value) in shift_dst
+                .iter_mut()
+                .zip(z_dst.iter_mut())
+                .zip(y_src.iter())
+                .zip(acc.iter())
+            {
+                let v = i32::from(value);
+                *s_slot = v;
+                *z_slot = y_val + v;
+            }
+        } else {
+            shift_dst.fill(0);
+            accumulate_challenge(positions, coefficients, stride, src, shift_dst);
+            for ((z_slot, &y_val), &v) in z_dst.iter_mut().zip(y_src.iter()).zip(shift_dst.iter()) {
+                *z_slot = y_val + v;
+            }
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if digits.len() >= 32 * ring_dim && akita_constant_time::in_secret_pool() {
+        use rayon::prelude::*;
+        digits
+            .par_chunks_exact(ring_dim)
+            .zip(y.par_chunks_exact(ring_dim))
+            .zip(
+                shift_out
+                    .par_chunks_exact_mut(ring_dim)
+                    .zip(z_out.par_chunks_exact_mut(ring_dim)),
+            )
+            .with_min_len(16)
+            .for_each(|((src, y_src), (shift_dst, z_dst))| {
+                apply(src, y_src, shift_dst, z_dst);
+            });
+        return Ok(());
+    }
+    for ((src, y_src), (shift_dst, z_dst)) in digits
+        .chunks_exact(ring_dim)
+        .zip(y.chunks_exact(ring_dim))
+        .zip(
+            shift_out
+                .chunks_exact_mut(ring_dim)
+                .zip(z_out.chunks_exact_mut(ring_dim)),
+        )
+    {
+        apply(src, y_src, shift_dst, z_dst);
+    }
+    Ok(())
+}
+
 fn accumulate_challenge<T>(
     positions: &[u8],
     coefficients: &[i8],
@@ -229,4 +327,110 @@ pub(super) fn add_unreduced_r64_poly_mul<F: Field>(
 pub(super) fn field_from_i32_ct<F: Field>(value: i32) -> F {
     let biased = (value as u32) ^ (1 << 31);
     F::from_u64(u64::from(biased)) - F::from_u64(1 << 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    #[test]
+    fn fused_mul_challenge_add_matches_two_pass_and_checks_geometry() {
+        let mut rng = ChaCha20Rng::from_seed([0x3b; 32]);
+        let positions = core::array::from_fn::<_, CHALLENGE_RING_DIM, _>(|k| k as u8);
+        let coefficients = core::array::from_fn::<_, CHALLENGE_RING_DIM, _>(|k| match k % 5 {
+            0 => 1i8,
+            1 => -1,
+            2 => 2,
+            3 => -2,
+            _ => 0,
+        });
+        for ring_dim in [128usize, 256, 512, 1024] {
+            let n = 40 * ring_dim;
+            let digits: Vec<i8> = (0..n).map(|_| ((rng.next_u32() & 15) as i8) - 8).collect();
+            let y: Vec<i32> = (0..n)
+                .map(|_| ((rng.next_u32() & 0xffff) as i32) - 0x8000)
+                .collect();
+
+            let mut expected_shift = vec![0i32; n];
+            let mut expected_z = vec![0i32; n];
+            let mut actual_shift_small = vec![0x5a5a_5a5ai32; n];
+            let mut actual_z_small = vec![-0x1234_5678i32; n];
+            let mut actual_shift_wide = vec![0x3c3c_3c3ci32; n];
+            let mut actual_z_wide = vec![-0x2345_6789i32; n];
+            akita_constant_time::run_secret(|| {
+                mul_challenge_into::<true>(
+                    &positions,
+                    &coefficients,
+                    ring_dim,
+                    &digits,
+                    &mut expected_shift,
+                );
+                for (dst, (&yv, &sv)) in expected_z
+                    .iter_mut()
+                    .zip(y.iter().zip(expected_shift.iter()))
+                {
+                    *dst = yv + sv;
+                }
+                mul_challenge_add_into::<true>(
+                    &positions,
+                    &coefficients,
+                    ring_dim,
+                    &digits,
+                    &y,
+                    &mut actual_shift_small,
+                    &mut actual_z_small,
+                )
+                .unwrap();
+                mul_challenge_add_into::<false>(
+                    &positions,
+                    &coefficients,
+                    ring_dim,
+                    &digits,
+                    &y,
+                    &mut actual_shift_wide,
+                    &mut actual_z_wide,
+                )
+                .unwrap();
+            })
+            .unwrap();
+            assert_eq!(
+                actual_shift_small, expected_shift,
+                "small ring_dim={ring_dim}"
+            );
+            assert_eq!(actual_z_small, expected_z, "small ring_dim={ring_dim}");
+            assert_eq!(
+                actual_shift_wide, expected_shift,
+                "wide ring_dim={ring_dim}"
+            );
+            assert_eq!(actual_z_wide, expected_z, "wide ring_dim={ring_dim}");
+        }
+
+        // Non-multiple length and mismatched output length must error.
+        let bad_digits = vec![1i8; 130];
+        let bad_y = vec![0i32; 130];
+        let mut bad_shift = vec![0i32; 130];
+        let mut bad_z = vec![0i32; 130];
+        assert!(mul_challenge_add_into::<true>(
+            &positions,
+            &coefficients,
+            128,
+            &bad_digits,
+            &bad_y,
+            &mut bad_shift,
+            &mut bad_z,
+        )
+        .is_err());
+        assert!(mul_challenge_add_into::<true>(
+            &positions,
+            &coefficients,
+            128,
+            &bad_digits[..128],
+            &bad_y[..128],
+            &mut bad_shift[..128],
+            &mut bad_z[..64],
+        )
+        .is_err());
+    }
 }
